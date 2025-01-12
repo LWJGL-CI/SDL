@@ -1,0 +1,348 @@
+name: LWJGL Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  S3_PARAMS: --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+  SDL_PARAMS: -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL=OFF -DCMAKE_BUILD_TYPE=Release
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    container: ${{ matrix.CONTAINER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            EXTRA_CFLAGS: -DLWJGL_XIGPE=1
+            RUNNER: ubuntu-latest
+            # Build against glibc 2.28 with GCC 15.
+            CONTAINER: almalinux:8@sha256:4a87d2615a770506e204c27d6248ac97f4df67f4e41e2e9c47c81f0ed0be98cb
+            CPU_FLAGS: -march=x86-64-v2
+          - ARCH: arm64
+            RUNNER: ubuntu-24.04-arm
+            DEB_ARCH: arm64
+          - ARCH: ppc64le
+            RUNNER: ubuntu-24.04
+            DEB_ARCH: ppc64el
+            TRIPLET: powerpc64le-linux-gnu
+            CPU_FLAGS: -mcpu=powerpc64le
+          - ARCH: riscv64
+            RUNNER: ubuntu-24.04
+            DEB_ARCH: riscv64
+            TRIPLET: riscv64-linux-gnu
+            CPU_FLAGS: -march=rv64g
+    env:
+      TRIPLET: ${{ matrix.TRIPLET }}
+      DEB_ARCH: ${{ matrix.DEB_ARCH }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies and activate GCC 15
+        if: matrix.ARCH == 'x64'
+        run: |
+          dnf -y install git epel-release dnf-plugins-core wget
+          wget https://pkgs.sysadmins.ws/el8/base/x86_64/raven-release-1.0.2-1.el8.noarch.rpm
+          rpm -ivh raven-release-1.0.2-1.el8.noarch.rpm
+          dnf config-manager --set-enabled powertools
+          dnf config-manager --set-enabled raven-extras
+          dnf -y install gcc-toolset-15-gcc gcc-toolset-15-gcc-c++ make cmake python3 pkgconf-pkg-config awscli
+          # Keep Wayland headers and runtime libraries on matching AlmaLinux versions.
+          dnf -y install --setopt='raven-extras.excludepkgs=wayland-devel,libwayland-*' \
+            alsa-lib-devel \
+            fribidi-devel \
+            pulseaudio-libs-devel \
+            pipewire-devel \
+            libX11-devel \
+            libXext-devel \
+            libXrandr-devel \
+            libXcursor-devel \
+            libXfixes-devel \
+            libXi-devel \
+            libXScrnSaver-devel \
+            libXtst-devel \
+            dbus-devel \
+            ibus-devel \
+            systemd-devel \
+            libxkbcommon-devel \
+            libglvnd-devel \
+            vulkan-devel \
+            wayland-devel \
+            wayland-protocols-devel \
+            libdrm-devel \
+            mesa-libgbm-devel \
+            libusbx-devel \
+            libdecor-devel \
+            libthai-devel \
+            pipewire-jack-audio-connection-kit-devel \
+            --exclude=rx-harfbuzz --exclude=rx-harfbuzz-devel --exclude=rx-harfbuzz-icu
+          source /opt/rh/gcc-toolset-15/enable
+          test "$(gcc -dumpversion)" = 15
+          echo /opt/rh/gcc-toolset-15/root/usr/bin >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure Ubuntu ports
+        if: matrix.TRIPLET
+        run: |
+          sudo sed -i '/^Architectures:/d; /^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          sudo tee /etc/apt/sources.list.d/ci-ubuntu-ports.sources >/dev/null <<EOF
+          Types: deb
+          URIs: https://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-backports noble-security
+          Components: main restricted universe multiverse
+          Architectures: $DEB_ARCH
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo dpkg --add-architecture "$DEB_ARCH"
+      - name: Install GCC 14 and build dependencies
+        if: matrix.ARCH != 'x64'
+        run: |
+          sudo apt-get update
+          if [[ -n "$TRIPLET" ]]; then
+            toolchain=("gcc-14-$TRIPLET" "g++-14-$TRIPLET" "libc6-dev-$DEB_ARCH-cross")
+            # Target GLib needs the host tools and emulator during installation.
+            toolchain+=(libglib2.0-dev-bin:amd64 qemu-user:amd64 "libglib2.0-dev:$DEB_ARCH")
+          else
+            toolchain=(gcc-14 g++-14)
+          fi
+          sudo apt-get -yq --no-install-recommends install "${toolchain[@]}" cmake pkg-config libwayland-bin wayland-protocols \
+            libasound2-dev:$DEB_ARCH \
+            libpulse-dev:$DEB_ARCH \
+            libaudio-dev:$DEB_ARCH \
+            libfribidi-dev:$DEB_ARCH \
+            libjack-dev:$DEB_ARCH \
+            libsndio-dev:$DEB_ARCH \
+            libusb-1.0-0-dev:$DEB_ARCH \
+            libx11-dev:$DEB_ARCH \
+            libxext-dev:$DEB_ARCH \
+            libxrandr-dev:$DEB_ARCH \
+            libxcursor-dev:$DEB_ARCH \
+            libxfixes-dev:$DEB_ARCH \
+            libxi-dev:$DEB_ARCH \
+            libxss-dev:$DEB_ARCH \
+            libxtst-dev:$DEB_ARCH \
+            libxkbcommon-dev:$DEB_ARCH \
+            libdrm-dev:$DEB_ARCH \
+            libgbm-dev:$DEB_ARCH \
+            libgl1-mesa-dev:$DEB_ARCH \
+            libgles2-mesa-dev:$DEB_ARCH \
+            libegl1-mesa-dev:$DEB_ARCH \
+            libdbus-1-dev:$DEB_ARCH \
+            libibus-1.0-dev:$DEB_ARCH \
+            libudev-dev:$DEB_ARCH \
+            libthai-dev:$DEB_ARCH \
+            libpipewire-0.3-dev:$DEB_ARCH \
+            libwayland-dev:$DEB_ARCH \
+            libdecor-0-dev:$DEB_ARCH
+      - name: Configure build
+        env:
+          CFLAGS: -std=c99 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 ${{ matrix.EXTRA_CFLAGS }} ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          target=()
+          if [[ -n "$TRIPLET" ]]; then
+            export CC="$TRIPLET-gcc-14" CXX="$TRIPLET-g++-14"
+            export PKG_CONFIG_LIBDIR="/usr/lib/$TRIPLET/pkgconfig:/usr/share/pkgconfig"
+            target=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.ARCH }})
+          elif [[ "${{ matrix.ARCH }}" == arm64 ]]; then
+            export CC=gcc-14 CXX=g++-14
+          else
+            export CC=gcc CXX=g++
+          fi
+          cmake -B build $SDL_PARAMS "${target[@]}"
+      - name: Build
+        run: |
+          cmake --build build --parallel
+          "${TRIPLET:+$TRIPLET-}strip" build/libSDL3.so
+      - name: Check glibc 2.28 compatibility
+        if: matrix.ARCH == 'x64'
+        run: |
+          lib=build/libSDL3.so
+          version=$(readelf -W --version-info "$lib" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "$lib requires $version (maximum GLIBC_2.28)"
+          printf '%s\n' "$version" GLIBC_2.28 | sort -VC
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H --skip 1 -n 1 > libSDL3.so.git
+      - name: Upload artifacts
+        env: &aws
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws s3 cp build/libSDL3.so s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libSDL3.so.git s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  freebsd:
+    name: FreeBSD x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Start VM
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: '14.4'
+          memory: 4G
+          environment_variables: SDL_PARAMS
+      - name: Install build dependencies
+        shell: cpa.sh {0}
+        run: sudo pkg install -y cmake gmake pkgconf
+      - name: Install dependencies
+        shell: cpa.sh {0}
+        run: |
+          sudo pkg install -y \
+            alsa-lib \
+            hidapi \
+            ibus \
+            jackit \
+            libdecor \
+            libthai \
+            fribidi \
+            libglvnd \
+            pulseaudio \
+            libX11 \
+            libXcursor \
+            libXext \
+            libXfixes \
+            libXi \
+            libXinerama \
+            libxkbcommon \
+            libXrandr \
+            libXrender \
+            libXScrnSaver \
+            libXtst \
+            pipewire \
+            sndio \
+            vulkan-headers \
+            vulkan-loader \
+            wayland \
+            wayland-protocols \
+            libXxf86vm \
+            evdev-proto \
+            libinotify \
+            dbus \
+            libudev-devd
+      - name: Configure build
+        shell: cpa.sh {0}
+        run: |
+          # Link options also reach the archiver in SDL's static X11 checks.
+          cmake -B build $SDL_PARAMS \
+            -DCMAKE_C_FLAGS="-march=x86-64-v2 -std=c99 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64-v2" \
+            -DSDL_CHECK_REQUIRED_INCLUDES=/usr/local/include \
+            -DCMAKE_REQUIRED_LINK_DIRECTORIES=/usr/local/lib
+      - name: Build
+        shell: cpa.sh {0}
+        run: |
+          cmake --build build --parallel
+          strip build/libSDL3.so
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H --skip 1 -n 1 > libSDL3.so.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libSDL3.so s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+          aws s3 cp libSDL3.so.git s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+
+  macos:
+    name: macOS ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: macos-26-intel
+            PLATFORM: x86_64
+            CPU_FLAGS: -march=x86-64-v3
+          - ARCH: arm64
+            RUNNER: lwjgl-macos-26-arm64
+            PLATFORM: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          cmake -B build $SDL_PARAMS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DCMAKE_OSX_ARCHITECTURES=${{ matrix.PLATFORM }}
+      - name: Build
+        run: |
+          cmake --build build --parallel
+          strip -u -r build/libSDL3.dylib
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H --skip 1 -n 1 > libSDL3.dylib.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libSDL3.dylib s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libSDL3.dylib.git s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  windows:
+    name: Windows ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: windows-2025
+            PLATFORM: x64
+            CPU_FLAGS: /arch:SSE4.2
+          - ARCH: arm64
+            RUNNER: windows-11-arm
+            PLATFORM: ARM64
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Install libusb
+        shell: pwsh
+        run: |
+          $triplet = "${{ matrix.ARCH }}-windows"
+          vcpkg install libusb --triplet $triplet
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT\installed\$triplet"
+          "LibUSB_ROOT=$prefix\include\libusb-1.0;$prefix\lib" >> $env:GITHUB_ENV
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: cmake -B build -G "Visual Studio 18 2026" -A ${{ matrix.PLATFORM }} %SDL_PARAMS% -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      - name: Build
+        run: cmake --build build --parallel --config Release
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%%H --skip 1 -n 1 > SDL3.dll.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build\Release\SDL3.dll s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/SDL3.dll ${{ env.S3_PARAMS }} || exit /b 1
+          aws s3 cp SDL3.dll.git s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
